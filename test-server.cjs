@@ -1,0 +1,27 @@
+const {spawn}=require('node:child_process'),assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),os=require('node:os'),crypto=require('node:crypto');
+const dir=fs.mkdtempSync(path.join(os.tmpdir(),'pulsmed-test-'));
+const child=spawn(process.execPath,[path.join(__dirname,'server.cjs')],{env:{...process.env,PORT:'4174',PULSE_DATA_DIR:dir},windowsHide:true,stdio:['ignore','pipe','pipe']});
+let cookieA='',cookieB='';const base='http://127.0.0.1:4174';
+async function call(url,method='GET',data,cookie='',extra={}){const r=await fetch(base+'/api/'+url,{method,headers:{'Content-Type':'application/json',Cookie:cookie,...extra},...(data?{body:JSON.stringify(data)}:{})});return {status:r.status,body:await r.json(),cookie:r.headers.get('set-cookie')?.split(';')[0]}}
+(async()=>{try{await new Promise((resolve,reject)=>{child.stdout.once('data',resolve);child.once('error',reject);child.once('exit',()=>reject(Error('Test server exited')))});
+const pass='Test-'+crypto.randomBytes(12).toString('hex'),pass2=pass+'-new';
+assert.equal((await call('state','PUT',{})).status,401);
+assert.equal((await call('register','POST',{name:'A',email:'bad',password:'tiny'})).status,400);
+let a=await call('register','POST',{name:'Тест А',email:'a@example.test',password:pass,specialty:'Кардіологія'});assert.equal(a.status,201);cookieA=a.cookie;assert.ok(cookieA);
+assert.equal((await call('register','POST',{name:'Тест A',email:'A@example.test',password:pass})).status,409);
+assert.equal((await call('login','POST',{email:'a@example.test',password:'incorrect'})).status,401);
+let b=await call('register','POST',{name:'Тест Б',email:'b@example.test',password:pass});cookieB=b.cookie;assert.equal(b.status,201);
+assert.equal((await call('profile','PUT',{name:'Олена Тест',city:'Київ',specialty:'Кардіологія'},cookieA)).status,200);
+assert.equal((await call('state','PUT',{saved:[1,2,2,100],read:[1],notes:{1:'Моя нотатка'},registrations:[{id:1}],quizResults:[{score:3,date:'2026-10-28T00:00:00Z'}]},cookieA)).status,200);
+let state=await call('session','GET',null,cookieA);assert.deepEqual(state.body.state.saved,[1,2]);assert.equal(state.body.state.notes[1],'Моя нотатка');assert.equal(state.body.profile.city,'Київ');
+assert.deepEqual((await call('session','GET',null,cookieB)).body.state.saved,[]);
+assert.equal((await call('profile','PUT',{name:'Bad origin'},cookieA,{Origin:'https://example.test'})).status,403);
+assert.equal((await call('password','POST',{currentPassword:'wrong',newPassword:pass2},cookieA)).status,400);
+let login=await call('login','POST',{email:'a@example.test',password:pass});let changed=await call('password','POST',{currentPassword:pass,newPassword:pass2},cookieA);assert.equal(changed.status,200);
+assert.equal((await call('session','GET',null,login.cookie)).body.profile,null);assert.equal((await call('login','POST',{email:'a@example.test',password:pass})).status,401);
+let newLogin=await call('login','POST',{email:'a@example.test',password:pass2});assert.equal(newLogin.status,200);assert.equal(newLogin.body.state.notes[1],'Моя нотатка');
+assert.equal((await call('logout','POST',{},newLogin.cookie)).status,200);assert.equal((await call('session','GET',null,newLogin.cookie)).body.profile,null);
+assert.equal((await fetch(base+'/data/accounts.json')).status,404);
+assert.ok(!(fs.readFileSync(path.join(dir,'accounts.json'),'utf8')).includes(pass2));
+console.log('PASS: registration, validation, duplicate email, login, profile, state persistence, isolation, CSRF origin, password change, session invalidation, logout, private data protection.');
+}catch(e){console.error(e);process.exitCode=1}finally{child.kill();child.once('exit',()=>{try{fs.unlinkSync(path.join(dir,'accounts.json'));fs.rmdirSync(dir)}catch{}})}})();
